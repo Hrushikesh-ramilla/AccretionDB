@@ -1,7 +1,6 @@
 #include "benchmark.h"
 #include "kvstore.h"
 #include "fault_injection.h"
-#include "http_server.h"
 #include <iostream>
 #include <chrono>
 #include <random>
@@ -29,8 +28,7 @@ static void bench_clean_dir(const std::string& dir) {
 }
 
 
-static std::string random_string(size_t length) {
-    thread_local std::mt19937 rng(std::random_device{}());
+static std::string random_string(size_t length, std::mt19937& rng) {
     const char charset[] =
         "0123456789"
         "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
@@ -47,9 +45,10 @@ static std::string random_string(size_t length) {
 
 
 
-void Benchmark::run_all(const std::string& type, int num_ops) {
-    std::string bench_dir = "acdb_run2_bench_dir";
-    std::vector<int> thread_counts = {1, 2, 4, 8, 16};
+void Benchmark::run_all(const std::string& type, int num_ops, int num_threads) {
+    const std::vector<int> thread_counts = num_threads == 0
+        ? std::vector<int>{1, 2, 4, 8, 16}
+        : std::vector<int>{num_threads};
     
     std::cout << "=== BENCHMARK: " << type << " ===\n";
     
@@ -58,18 +57,10 @@ void Benchmark::run_all(const std::string& type, int num_ops) {
         bench_clean_dir(bench_dir);
         std::cout << "\n[" << t << " THREADS]\n";
         
-        // Run only once (warm-like since we create from scratch but no double run)
-        run_workload(bench_dir, type, true, num_ops, t);
-    }
-    
-    // Mandated Large Scale Benchmark (5M Ops)
-    if (type == "random_write_async" || type == "random_write") {
-        std::cout << "\n=== MANDATED LARGE SCALE BENCHMARK (5M Ops) ===\n";
+        run_workload(bench_dir, type, num_ops, t);
         bench_clean_dir(bench_dir);
-        run_workload(bench_dir, type, true, 5000000, 16);
     }
     
-    bench_clean_dir(bench_dir);
 }
 
 void Benchmark::run_fault_injection() {
@@ -251,7 +242,7 @@ void Benchmark::run_stress_test() {
     bench_clean_dir(dir);
 }
 
-void Benchmark::run_workload(const std::string& dir, const std::string& type, bool is_warm, int num_ops, int num_threads) {
+void Benchmark::run_workload(const std::string& dir, const std::string& type, int num_ops, int num_threads) {
     EngineMetrics final_metrics;
     double duration_s = 0;
     std::vector<double> latencies;
@@ -260,14 +251,10 @@ void Benchmark::run_workload(const std::string& dir, const std::string& type, bo
     {
         KVStore store(dir);
         
-        g_http_kvstore = &store;
-        
-        store.metrics().reset(); // ensure clean metrics for this run
-        
-        // Pre-populate if this is a read test and it's the cold run (to have data to read)
-        if (!is_warm && (type == "random_read" || type == "mixed")) {
+        if (type == "random_read" || type == "mixed") {
+            std::mt19937 seed(0);
             for (int i = 0; i < num_ops; ++i) {
-                store.put("key_" + std::to_string(i), random_string(100));
+                store.put("key_" + std::to_string(i), random_string(100, seed));
             }
             store.metrics().reset(); // reset metrics after setup
         }
@@ -276,32 +263,32 @@ void Benchmark::run_workload(const std::string& dir, const std::string& type, bo
         std::vector<std::jthread> threads;
         int ops_per_thread = num_ops / num_threads;
 
-        auto start_time = high_resolution_clock::now();
+        auto start_time = steady_clock::now();
 
         for (int t = 0; t < num_threads; ++t) {
             int start_idx = t * ops_per_thread;
             int end_idx = (t == num_threads - 1) ? num_ops : start_idx + ops_per_thread;
             
-            threads.emplace_back([&store, type, num_ops, start_idx, end_idx, &latencies]() {
-                thread_local std::mt19937 rng(std::random_device{}());
+            threads.emplace_back([&store, type, num_ops, t, start_idx, end_idx, &latencies]() {
+                std::mt19937 rng(t + 1);
                 std::uniform_int_distribution<int> dist(0, num_ops - 1);
                 std::uniform_int_distribution<int> mixed_dist(0, 99);
 
                 for (int i = start_idx; i < end_idx; ++i) {
-                    auto op_start = high_resolution_clock::now();
+                    auto op_start = steady_clock::now();
                     
                     if (type == "random_write") {
-                        store.put("key_" + std::to_string(dist(rng)), random_string(100));
+                        store.put("key_" + std::to_string(dist(rng)), random_string(100, rng));
                     } 
                     else if (type == "random_write_async") {
                         KVStore::WriteOptions opts;
                         opts.sync = false;
-                        store.put("key_" + std::to_string(dist(rng)), random_string(100), opts);
+                        store.put("key_" + std::to_string(dist(rng)), random_string(100, rng), opts);
                     }
                     else if (type == "sequential_write") {
                         char buf[32];
                         snprintf(buf, sizeof(buf), "seq_%08d", i);
-                        store.put(buf, random_string(100));
+                        store.put(buf, random_string(100, rng));
                     } 
                     else if (type == "random_read") {
                         std::string val;
@@ -312,16 +299,16 @@ void Benchmark::run_workload(const std::string& dir, const std::string& type, bo
                             std::string val;
                             store.get("key_" + std::to_string(dist(rng)), val);
                         } else {
-                            store.put("key_" + std::to_string(dist(rng)), random_string(100));
+                            store.put("key_" + std::to_string(dist(rng)), random_string(100, rng));
                         }
                     }
 
-                    auto op_end = high_resolution_clock::now();
-                    auto dur_us = duration_cast<microseconds>(op_end - op_start).count();
+                    auto op_end = steady_clock::now();
+                    const auto dur_us = duration<double, std::micro>(op_end - op_start).count();
                     latencies[i] = dur_us;
                     
                     if (type == "sequential_write" && dur_us > 5000) {
-                        auto now_ms = duration_cast<milliseconds>(op_end.time_since_epoch()).count();
+                        auto now_ms = duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
                         std::ofstream trace_out("acdb_trace.txt", std::ios::app);
                         trace_out << "SPIKE " << now_ms << " " << dur_us << "us\n";
                     }
@@ -337,8 +324,8 @@ void Benchmark::run_workload(const std::string& dir, const std::string& type, bo
         // Wait for all threads to finish implicitly via jthread destruction
         threads.clear();
 
-        auto end_time = high_resolution_clock::now();
-        duration_s = duration_cast<milliseconds>(end_time - start_time).count() / 1000.0;
+        auto end_time = steady_clock::now();
+        duration_s = duration<double>(end_time - start_time).count();
         final_metrics = store.metrics();
         std::sort(latencies.begin(), latencies.end());
         double p50 = latencies[num_ops * 0.50];
@@ -361,7 +348,6 @@ void Benchmark::run_workload(const std::string& dir, const std::string& type, bo
                   << "Compactions: " << m.compaction_count << " ("
                   << m.compaction_duration_ms << " ms total)\n";
         
-        g_http_kvstore = nullptr;
     } // store is destructed here, releasing ALL file handles
     
 #if ENABLE_TELEMETRY

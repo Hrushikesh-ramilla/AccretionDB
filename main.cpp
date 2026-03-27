@@ -518,14 +518,16 @@ static void test_crash_during_compaction(const std::string& dir) {
     }
 }
 
-static void test_crash_during_gc(const std::string& dir) {
-    std::cout << "\n=== Test 19: Crash During GC ===\n";
+static void test_acknowledged_value_survives_restart(const std::string& dir) {
+    std::cout << "\n=== Test 19: Value survives restart ===\n";
     clean_dir(dir);
     {
         KVStore store(dir);
         store.put("gc_crash", "val");
     }
-    expect_true(true, "GC write path uses safe put()");
+    KVStore recovered(dir);
+    std::string value;
+    expect_true(recovered.get("gc_crash", value) && value == "val", "acknowledged value survives restart");
 }
 
 // ── Phase 5 Tests ──────────────────────────────────────────────
@@ -579,8 +581,7 @@ static void test_bloom_skip_effectiveness(const std::string& dir) {
 static void test_benchmark_consistency() {
     std::cout << "\n=== Test 23: Benchmark Consistency Isolation ===\n";
     // Local quick test limits to bypass CI lock/timeout
-    Benchmark::run_all("random_write", 1000);
-    expect_true(true, "Benchmark cleanly isolated structural mapping dynamically");
+    Benchmark::run_all("random_write", 32, 2);
 }
 
 // ── Phase 5 Validation Additions ────────────────────────────────
@@ -655,16 +656,12 @@ static void test_bloom_invariant_disabling(const std::string& dir) {
 // ── main ───────────────────────────────────────────────────────
 
 int main(int argc, char* argv[]) {
-    start_http_server();
-
     if (argc > 1 && std::string(argv[1]) == "web") {
-        std::cout << "Starting web dashboard mode on port 8080 (or $PORT)...\n";
+        std::cout << "Starting HTTP API on port 8080 (or $PORT)...\n";
         KVStore store("acdb_production");
         g_http_kvstore = &store;
-        while (true) {
-            std::this_thread::sleep_for(std::chrono::hours(1));
-        }
-        return 0;
+        http_server_loop();
+        return 1;
     }
 
     if (argc > 1 && std::string(argv[1]) == "redis") {
@@ -673,6 +670,7 @@ int main(int argc, char* argv[]) {
         if (argc > 2) port = std::stoi(argv[2]);
         KVStore store("acdb_production");
         g_http_kvstore = &store;
+        start_http_server();
         RespServer server(store, port);
         server.run();
         return 0;
@@ -688,9 +686,15 @@ int main(int argc, char* argv[]) {
             Benchmark::run_fault_crash_target(target);
             return 0;
         }
-        int num_threads = (argc > 3) ? std::stoi(argv[3]) : 4;
-        int num_entries = (argc > 4) ? std::stoi(argv[4]) : 100000;
-        Benchmark::run_all(type, num_entries);
+        int num_threads = (argc > 3) ? std::stoi(argv[3]) : 0;
+        int num_entries = (argc > 4) ? std::stoi(argv[4]) : 1000;
+        if (num_threads < 0 || num_threads > 256 || num_entries < 1 ||
+            (type != "random_write" && type != "random_write_async" && type != "sequential_write" &&
+             type != "random_read" && type != "mixed")) {
+            std::cerr << "Usage: acdb bench [random_write|random_write_async|sequential_write|random_read|mixed] [threads] [operations]\n";
+            return 1;
+        }
+        Benchmark::run_all(type, num_entries, num_threads);
         return 0;
     }
 
@@ -720,7 +724,7 @@ int main(int argc, char* argv[]) {
     test_compaction_correctness(dir);
     test_gc_correctness(dir);
     test_crash_during_compaction(dir);
-    test_crash_during_gc(dir);
+    test_acknowledged_value_survives_restart(dir);
 
     test_bloom_no_false_negatives(dir);
     test_bloom_skip_effectiveness(dir);

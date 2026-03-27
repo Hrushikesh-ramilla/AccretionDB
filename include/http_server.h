@@ -1,6 +1,7 @@
 #ifndef ACDB_HTTP_SERVER_H
 #define ACDB_HTTP_SERVER_H
 
+#include "socket_compat.h"
 #include "kvstore.h"
 #include <thread>
 #include <string>
@@ -9,8 +10,8 @@
 #include <cstdlib>
 #include <algorithm>
 #include <cstring>
-
-#include "socket_compat.h"
+#include <random>
+#include <vector>
 
 inline KVStore* g_http_kvstore = nullptr;
 
@@ -151,13 +152,20 @@ inline void http_server_loop() {
             size_t l1_count = g_http_kvstore->l1_count();
             size_t l0_size = g_http_kvstore->l0_size();
             size_t l1_size = g_http_kvstore->l1_size();
-            uint64_t p99 = g_http_kvstore->metrics().p99_latency_us.load();
+            const EngineMetrics metrics = g_http_kvstore->metrics();
+            const auto p99 = metrics.p99_latency_us.load();
+            const auto user_bytes = metrics.user_bytes_written.load();
+            const auto ssts = metrics.sst_considered.load();
             
             std::string json = "{";
             json += "\"memtable_size\":" + std::to_string(mem_size) + ",";
             json += "\"l0_files\":{\"count\":" + std::to_string(l0_count) + ",\"size\":" + std::to_string(l0_size) + "},";
             json += "\"l1_files\":{\"count\":" + std::to_string(l1_count) + ",\"size\":" + std::to_string(l1_size) + "},";
-            json += "\"p99_latency_us\":" + std::to_string(p99);
+            json += "\"p99_latency_us\":" + (p99 != 0 ? std::to_string(p99) : "null") + ",";
+            json += "\"write_amplification\":" + (user_bytes != 0
+                ? std::to_string(static_cast<double>(metrics.storage_bytes_written.load()) / user_bytes) : "null") + ",";
+            json += "\"bloom_effectiveness\":" + (ssts != 0
+                ? std::to_string(static_cast<double>(metrics.bloom_skips.load()) / ssts) : "null");
             json += "}";
             send_response(200, "OK", "application/json", json);
         }
@@ -194,27 +202,47 @@ inline void http_server_loop() {
         else if (request.find("POST /api/bench") != std::string::npos) {
             int ops = extract_json_int(request, "ops");
             if (ops <= 0) ops = 1000;
-            std::string type = extract_json_str(request, "type");
-            
-            auto t1 = std::chrono::high_resolution_clock::now();
-            for (int i=0; i<ops; i++) {
-                if (type == "random_read") {
-                    std::string val;
-                    g_http_kvstore->get("bench_key_" + std::to_string(rand() % ops), val);
-                } else {
-                    g_http_kvstore->put("bench_key_" + std::to_string(rand() % ops), "bench_value");
-                }
+            const std::string type = extract_json_str(request, "type");
+            if (ops > 10000 || (type != "random_read" && type != "random_write" &&
+                                type != "sequential_write" && type != "mixed")) {
+                send_response(400, "Bad Request", "application/json", R"({"error":"invalid benchmark type or operation count"})");
+                closesocket(client_socket);
+                continue;
             }
-            auto t2 = std::chrono::high_resolution_clock::now();
-            auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(t2 - t1).count();
-            if (ms == 0) ms = 1;
             
-            int throughput = (ops * 1000) / ms;
+            using Clock = std::chrono::steady_clock;
+            std::mt19937 random(0);
+            std::vector<double> latency_us;
+            latency_us.reserve(ops);
+            int reads = 0;
+            int hits = 0;
+            const auto start = Clock::now();
+            for (int i=0; i<ops; i++) {
+                const auto key = "bench_key_" + std::to_string(type == "sequential_write" ? i : random() % ops);
+                const bool read = type == "random_read" || (type == "mixed" && random() % 100 < 70);
+                const auto operation_start = Clock::now();
+                if (read) {
+                    std::string val;
+                    ++reads;
+                    hits += g_http_kvstore->get(key, val);
+                } else {
+                    g_http_kvstore->put(key, "bench_value");
+                }
+                latency_us.push_back(std::chrono::duration<double, std::micro>(Clock::now() - operation_start).count());
+            }
+            const auto elapsed = std::chrono::duration<double>(Clock::now() - start).count();
+            std::sort(latency_us.begin(), latency_us.end());
+            const auto p50 = latency_us[(ops * 50 + 99) / 100 - 1];
+            const auto p99 = latency_us[(ops * 99 + 99) / 100 - 1];
+            g_http_kvstore->metrics().p99_latency_us.store(static_cast<uint64_t>(p99 + 0.999));
+            
             std::string json = "{";
-            json += "\"throughput_ops_per_sec\":" + std::to_string(throughput) + ",";
-            json += "\"elapsed_ms\":" + std::to_string(ms) + ",";
-            json += "\"p50_us\":0,";
-            json += "\"p99_us\":0";
+            json += "\"throughput_ops_per_sec\":" + std::to_string(static_cast<uint64_t>(ops / elapsed)) + ",";
+            json += "\"elapsed_ms\":" + std::to_string(elapsed * 1000) + ",";
+            json += "\"p50_us\":" + std::to_string(p50) + ",";
+            json += "\"p99_us\":" + std::to_string(p99) + ",";
+            json += "\"reads\":" + std::to_string(reads) + ",";
+            json += "\"read_hits\":" + std::to_string(hits);
             json += "}";
             send_response(200, "OK", "application/json", json);
         }

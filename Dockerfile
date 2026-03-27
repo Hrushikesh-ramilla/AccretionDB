@@ -25,7 +25,7 @@ WORKDIR /app
 # Copy the compiled binary
 COPY --from=builder /build/acdb ./acdb
 
-# Expose the dashboard port (Azure overrides this via PORT env var)
+# Expose the HTTP port (Azure overrides this via PORT env var)
 EXPOSE 8080
 EXPOSE 6379
 
@@ -33,5 +33,5 @@ EXPOSE 6379
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
     CMD wget -qO- http://localhost:${PORT:-8080}/state || exit 1
 
-# Default: start the HTTP server in web mode for the dashboard
+# Default: start the HTTP server in HTTP mode
 CMD ["./acdb", "web"]

@@ -26,15 +26,7 @@ jobs:
         run: g++ --version
 
       - name: Compile AccretionDB
-        run: |
-          g++ -std=c++20 -O2 -Wall -Wextra -Iinclude \
-              src/crc32.cpp src/wal.cpp src/vlog.cpp src/sstable.cpp \
-              src/arena.cpp src/skiplist.cpp src/memtable.cpp \
-              src/version_edit.cpp src/version_set.cpp src/compaction.cpp \
-              src/vlog_gc.cpp src/bloom.cpp src/benchmark.cpp \
-              src/kvstore.cpp src/thread_pool.cpp src/resp_server.cpp \
-              src/fault_injection.cpp main.cpp \
-              -pthread -o acdb
+        run: make -j2 acdb
 
       - name: Run test suite (25 tests)
         run: ./acdb
@@ -62,11 +54,11 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Smoke test — dashboard responds
+      - name: Smoke test metrics API
         run: |
           docker run -d --name accretiondb-smoke -p 8080:8080 accretiondb:ci
           sleep 3
-          curl -sf http://localhost:8080/api/metrics | python3 -c "
+          curl -fsS --retry 8 --retry-connrefused http://localhost:8080/api/metrics | python3 -c "
           import sys, json
           d = json.load(sys.stdin)
           assert 'write_amplification' in d, 'missing write_amplification'

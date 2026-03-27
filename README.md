@@ -58,7 +58,7 @@ Building a correct storage engine — not just a fast one — requires solving s
 
 Concurrent `put()` calls batch into a single `fsync` via a lock-free leader/follower scheme. Each writer links itself onto a lock-free queue with a CAS loop (`link_one()`). The thread that wins becomes the leader for that round, collects every writer that arrived before the batch closed, appends all their VLog + WAL records, and issues exactly one VLog `fsync` and one WAL `fsync` for the whole batch before waking every follower. 
 
-This amortizes the fixed cost of `fsync` across concurrent writers: single-threaded throughput is ~243 ops/s, but with 16 concurrent writers, throughput reaches **~8,386 ops/s — a ~35x concurrency speedup**.
+Batching amortizes the fixed sync costs across concurrent writers. Measure the effect using the same sync workload at different thread counts.
 
 ```mermaid
 sequenceDiagram
@@ -195,7 +195,7 @@ On startup, `KVStore::recover()` executes:
 </p>
 
 ### Concurrent Throughput
-AccretionDB achieves **>413,000 ops/sec concurrent throughput**, scaling dynamically via its lock-free group commit architecture and custom Arena allocator. Write amplification remains mathematically anchored at ~2.04x - 2.07x even under heavy sequential overlap, showcasing the extreme SSD endurance benefits of WiscKey value separation over traditional LSMs.
+Report sync and async write workloads separately. The CLI reports throughput, latency percentiles and write amplification estimated from engine byte counters. SSD hardware write amplification requires device measurements.
 
 ### Stability and Reliability
 AccretionDB has undergone extensive stress-testing to validate its concurrency and durability invariants against edge cases (e.g., sudden process termination during flush, multi-threaded group commit contention). The MMap (Memory-Mapped I/O) implementation for SSTable Bloom filters and lock-free thread pool exhibit stable, crash-safe performance under sustained load without memory leaks or race conditions.
@@ -206,10 +206,9 @@ AccretionDB has undergone extensive stress-testing to validate its concurrency a
 
 AccretionDB ships with a built-in RESP server, allowing it to act as a drop-in high-performance Redis replacement.
 
-## HTTP Observability Dashboard
+## HTTP Metrics
 
-AccretionDB provides a single, zero-dependency HTTP observability endpoint on port `8080`.
-Navigating to `http://localhost:8080` opens a fully self-contained terminal-styled dashboard that polls `/state` to visualize the LSM tree levels, Memtable capacity, and live latency metrics.
+Run `./acdb web` to start the HTTP API, then query metrics with `curl http://localhost:8080/api/metrics`. The JSON reports memtable size, SSTable levels, write amplification, and Bloom filter skips. A metric with no samples is reported as `null`. Use the CLI benchmark for workload timing.
 
 ### Running the Server
 
@@ -283,7 +282,8 @@ Requires `g++` with C++20 support (mingw-w64, gcc 13+, or clang 16+).
 
 ```bash
 mingw32-make          # Build AccretionDB
-.\acdb.exe bench      # Run the benchmark suite (>413,000 ops/sec!)
+.\acdb.exe bench random_write 4 1000       # Synchronous writes, 4 threads
+.\acdb.exe bench random_write_async 4 1000 # Separate non-sync workload
 .\acdb.exe            # Run test suite
 .\acdb.exe redis      # Start the RESP/Redis server mode
 mingw32-make clean    # Clean build artifacts
